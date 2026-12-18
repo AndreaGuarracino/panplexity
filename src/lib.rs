@@ -378,25 +378,27 @@ pub fn parse_gfa(filename: &FilePath) -> std::io::Result<GFA> {
 }
 
 pub fn reconstruct_path_sequence(path: &Path, nodes: &HashMap<String, Node>) -> Vec<u8> {
+    path_sequence(path.nodes.iter().filter_map(|(id, fwd)| Some((nodes.get(id)?.sequence.as_bytes(), *fwd))))
+}
+
+/// Path sequence from its steps (node sequence, is_forward).
+pub fn path_sequence<'a>(steps: impl IntoIterator<Item = (&'a [u8], bool)>) -> Vec<u8> {
     let mut sequence = Vec::new();
 
-    for (node_id, is_forward) in &path.nodes {
-        if let Some(node) = nodes.get(node_id) {
-            let node_seq = node.sequence.as_bytes();
-            if *is_forward {
-                sequence.extend_from_slice(node_seq);
-            } else {
-                // Reverse complement
-                for &base in node_seq.iter().rev() {
-                    let rc = match base {
-                        b'A' | b'a' => b'T',
-                        b'T' | b't' => b'A',
-                        b'C' | b'c' => b'G',
-                        b'G' | b'g' => b'C',
-                        _ => base,
-                    };
-                    sequence.push(rc);
-                }
+    for (node_seq, is_forward) in steps {
+        if is_forward {
+            sequence.extend_from_slice(node_seq);
+        } else {
+            // Reverse complement
+            for &base in node_seq.iter().rev() {
+                let rc = match base {
+                    b'A' | b'a' => b'T',
+                    b'T' | b't' => b'A',
+                    b'C' | b'c' => b'G',
+                    b'G' | b'g' => b'C',
+                    _ => base,
+                };
+                sequence.push(rc);
             }
         }
     }
@@ -466,27 +468,26 @@ pub fn map_regions_to_nodes(
     nodes: &HashMap<String, Node>,
     regions: &[(usize, usize)],
 ) -> HashSet<String> {
-    let mut marked_nodes = HashSet::new();
-    let mut current_pos = 0;
+    let steps: Vec<_> = path.nodes.iter().filter_map(|(id, _)| Some((id, nodes.get(id)?.length))).collect();
+    let marked = overlapping_steps(regions, steps.iter().map(|&(_, len)| len));
+    steps.into_iter().zip(marked).filter(|&(_, m)| m).map(|((id, _), _)| id.clone()).collect()
+}
 
-    for (node_id, _is_forward) in &path.nodes {
-        if let Some(node) = nodes.get(node_id) {
-            let node_start = current_pos;
-            let node_end = current_pos + node.length;
-
-            // Check if this node overlaps with any low-complexity region
-            for &(region_start, region_end) in regions {
-                if !(region_end < node_start || region_start >= node_end) {
-                    marked_nodes.insert(node_id.clone());
-                    break;
-                }
+/// Per step (given its length, in path order), whether it overlaps a region (sorted, merged, end inclusive).
+pub fn overlapping_steps(regions: &[(usize, usize)], step_lengths: impl IntoIterator<Item = usize>) -> Vec<bool> {
+    let (mut r, mut node_start) = (0, 0);
+    step_lengths
+        .into_iter()
+        .map(|len| {
+            let node_end = node_start + len;
+            while r < regions.len() && regions[r].1 < node_start {
+                r += 1;
             }
-
-            current_pos = node_end;
-        }
-    }
-
-    marked_nodes
+            let hit = r < regions.len() && regions[r].0 < node_end;
+            node_start = node_end;
+            hit
+        })
+        .collect()
 }
 
 pub fn map_complexity_to_nodes(
@@ -641,46 +642,20 @@ pub fn path_complexities(gfa: &GFA, measure: Measure, window_size: usize) -> Vec
         .par_iter()
         .map(|path| {
             debug!("Processing path: {}", path.name);
-            let sequence = reconstruct_path_sequence(path, &gfa.nodes);
-
-            if sequence.len() <= window_size {
-                warn!("  Path too short for window size, skipping");
-                return None;
-            }
-
-            Some(match measure {
-                Measure::Linguistic { k } => linguistic_complexity(&sequence, k, window_size),
-                Measure::Entropy { step } => {
-                    Complexity::Values(shannon_entropy_complexity(&sequence, window_size, step))
-                }
-            })
+            path_complexity(&reconstruct_path_sequence(path, &gfa.nodes), measure, window_size)
         })
         .collect()
 }
 
-/// Nodes overlapping a low-complexity region (windows below threshold, merged within merge_threshold bp).
-pub fn low_complexity_nodes(
-    gfa: &GFA,
-    complexities: &[Option<Complexity>],
-    measure: Measure,
-    window_size: usize,
-    threshold: f64,
-    merge_threshold: usize,
-) -> HashSet<String> {
-    let step_size = measure.step(window_size);
-    gfa.paths
-        .par_iter()
-        .zip(complexities)
-        .filter_map(|(path, complexity)| {
-            let (regions, _) = find_low_complexity_regions(
-                complexity.as_ref()?,
-                threshold,
-                window_size,
-                step_size,
-                merge_threshold,
-            );
-            Some(map_regions_to_nodes(path, &gfa.nodes, &regions))
-        })
-        .flatten()
-        .collect()
+/// Complexity of one path sequence; None if not longer than the window.
+pub fn path_complexity(sequence: &[u8], measure: Measure, window_size: usize) -> Option<Complexity> {
+    if sequence.len() <= window_size {
+        warn!("  Path too short for window size, skipping");
+        return None;
+    }
+
+    Some(match measure {
+        Measure::Linguistic { k } => linguistic_complexity(sequence, k, window_size),
+        Measure::Entropy { step } => Complexity::Values(shannon_entropy_complexity(sequence, window_size, step)),
+    })
 }

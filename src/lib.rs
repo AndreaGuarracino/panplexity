@@ -236,22 +236,36 @@ pub fn linguistic_complexity(seq: &[u8], k: u8, w: usize) -> Complexity {
     }
 }
 
-// Distinct k-mers per w-base window (step 1)
-fn distinct_kmers(seq: &[u8], k: usize, w: usize, mut emit: impl FnMut(usize)) {
-    let mut kmers: Vec<u64> = Vec::with_capacity(seq.len() - k + 1);
+// Distinct k-mers per w-base window (step 1); u32 k-mers up to k = 16 keep the table small
+fn distinct_kmers(seq: &[u8], k: usize, w: usize, emit: impl FnMut(usize)) {
+    if k <= 16 {
+        distinct_kmers_as(seq, k, w, |km| km as u32, emit)
+    } else {
+        distinct_kmers_as(seq, k, w, |km| km, emit)
+    }
+}
+
+fn distinct_kmers_as<K: Copy + Eq + std::hash::Hash>(
+    seq: &[u8],
+    k: usize,
+    w: usize,
+    key: impl Fn(u64) -> K,
+    mut emit: impl FnMut(usize),
+) {
+    let mut kmers: Vec<K> = Vec::with_capacity(seq.len() - k + 1);
     let mut kmer = 0u64;
     for &base in &seq[..k] {
         kmer = (kmer << 2) | u64::from(base_to_code(base));
     }
-    kmers.push(kmer);
+    kmers.push(key(kmer));
     let mask = (1u64 << (2 * k)) - 1;
     for &base in &seq[k..] {
         kmer = ((kmer << 2) | u64::from(base_to_code(base))) & mask;
-        kmers.push(kmer);
+        kmers.push(key(kmer));
     }
 
     let per_window = w - k + 1;
-    let mut counts: FxHashMap<u64, u32> = FxHashMap::default();
+    let mut counts: FxHashMap<K, u32> = FxHashMap::default();
     let mut unique = 0usize;
 
     // Initialize first window

@@ -223,35 +223,30 @@ pub fn linguistic_complexity(seq: &[u8], k: u8, w: usize) -> Complexity {
     let ku = usize::from(k);
     let theoretical_max = std::cmp::min(w + 1 - ku, 1 << (2 * ku));
     let mult = 1.0 / theoretical_max as f64;
-    let n = seq.len() - w + 1;
     // distinct counts never exceed theoretical_max
     if theoretical_max <= usize::from(u8::MAX) {
-        let mut res = Vec::with_capacity(n);
-        distinct_kmers(seq, ku, w, |u| res.push(u as u8));
-        Complexity::Counts8(res, mult)
+        Complexity::Counts8(distinct_kmers(seq, ku, w, |u| u as u8), mult)
     } else {
-        let mut res = Vec::with_capacity(n);
-        distinct_kmers(seq, ku, w, |u| res.push(u as u32));
-        Complexity::Counts32(res, mult)
+        Complexity::Counts32(distinct_kmers(seq, ku, w, |u| u as u32), mult)
     }
 }
 
 // Distinct k-mers per w-base window (step 1); u32 k-mers up to k = 16 keep the table small
-fn distinct_kmers(seq: &[u8], k: usize, w: usize, emit: impl FnMut(usize)) {
+fn distinct_kmers<T>(seq: &[u8], k: usize, w: usize, count: impl Fn(usize) -> T) -> Vec<T> {
     if k <= 16 {
-        distinct_kmers_as(seq, k, w, |km| km as u32, emit)
+        distinct_kmers_as(seq, k, w, |km| km as u32, count)
     } else {
-        distinct_kmers_as(seq, k, w, |km| km, emit)
+        distinct_kmers_as(seq, k, w, |km| km, count)
     }
 }
 
-fn distinct_kmers_as<K: Copy + Eq + std::hash::Hash>(
+fn distinct_kmers_as<K: Copy + Eq + std::hash::Hash, T>(
     seq: &[u8],
     k: usize,
     w: usize,
     key: impl Fn(u64) -> K,
-    mut emit: impl FnMut(usize),
-) {
+    count: impl Fn(usize) -> T,
+) -> Vec<T> {
     let mut kmers: Vec<K> = Vec::with_capacity(seq.len() - k + 1);
     let mut kmer = 0u64;
     for &base in &seq[..k] {
@@ -274,7 +269,9 @@ fn distinct_kmers_as<K: Copy + Eq + std::hash::Hash>(
         unique += (*c == 0) as usize;
         *c += 1;
     }
-    emit(unique);
+    // allocated after the k-mer table, so the freed table is reused by the next path
+    let mut res = Vec::with_capacity(seq.len() - w + 1);
+    res.push(count(unique));
 
     // Slide window
     for i in 0..(kmers.len() - per_window) {
@@ -284,8 +281,9 @@ fn distinct_kmers_as<K: Copy + Eq + std::hash::Hash>(
         let c = counts.entry(kmers[i + per_window]).or_insert(0);
         unique += (*c == 0) as usize;
         *c += 1;
-        emit(unique);
+        res.push(count(unique));
     }
+    res
 }
 
 #[derive(Clone)]

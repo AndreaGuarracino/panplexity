@@ -2,6 +2,7 @@ use flate2::read::GzDecoder;
 use log::{debug, warn};
 use noodles::bgzf::{io::Reader as BgzfReader, io::Writer as BgzfWriter};
 use rayon::prelude::*;
+use rustc_hash::FxHashMap;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -74,6 +75,56 @@ pub fn calculate_iqr_threshold(complexity_values: &[f64], iqr_multiplier: f64) -
     (q1, q3, iqr, threshold)
 }
 
+/// Q1, Q3, IQR and Q1 - multiplier * IQR over all windows; counts go through a histogram.
+pub fn iqr_threshold(complexities: &[Option<Complexity>], iqr_multiplier: f64) -> (f64, f64, f64, f64) {
+    let all = || complexities.iter().flatten();
+    if all().any(|c| matches!(c, Complexity::Values(_))) {
+        let values: Vec<f64> = all().flat_map(|c| (0..c.len()).map(move |i| c.value(i))).collect();
+        return calculate_iqr_threshold(&values, iqr_multiplier);
+    }
+    let mut hist: Vec<u64> = Vec::new();
+    let mut mult = 0.0;
+    let mut add = |u: usize| {
+        if u >= hist.len() {
+            hist.resize(u + 1, 0);
+        }
+        hist[u] += 1;
+    };
+    for c in all() {
+        match c {
+            Complexity::Counts8(v, m) => (v.iter().for_each(|&u| add(usize::from(u))), mult = *m),
+            Complexity::Counts32(v, m) => (v.iter().for_each(|&u| add(u as usize)), mult = *m),
+            Complexity::Values(_) => unreachable!(),
+        };
+    }
+    let n: u64 = hist.iter().sum();
+    if n == 0 {
+        return (0.0, 0.0, 0.0, 0.0);
+    }
+    // value at a rank of the sorted windows, as calculate_percentile
+    let at = |rank: u64| {
+        let mut seen = 0u64;
+        let u = hist.iter().position(|&c| {
+            seen += c;
+            seen > rank
+        });
+        u.expect("rank below the number of windows") as f64 * mult
+    };
+    let percentile = |p: f64| {
+        let index = (p / 100.0) * (n - 1) as f64;
+        let (lower, upper) = (index.floor() as u64, index.ceil() as u64);
+        if lower == upper {
+            at(lower)
+        } else {
+            let weight = index - lower as f64;
+            at(lower) * (1.0 - weight) + at(upper) * weight
+        }
+    };
+    let (q1, q3) = (percentile(25.0), percentile(75.0));
+    let iqr = q3 - q1;
+    (q1, q3, iqr, q1 - iqr_multiplier * iqr)
+}
+
 // Shannon entropy complexity function
 pub fn shannon_entropy_complexity(seq: &[u8], window_size: usize, step: usize) -> Vec<f64> {
     if seq.is_empty() || window_size == 0 {
@@ -137,13 +188,57 @@ fn entropy_from_counts(counts: &[usize; 5], window_len: usize) -> f64 {
     entropy
 }
 
-// Linguistic complexity function (produces sliding window results)
-pub fn linguistic_complexity(seq: &[u8], k: u8, w: usize) -> Vec<f64> {
-    let n = seq.len();
+/// Per-window complexity of a path: linguistic as distinct k-mer counts times a scale, entropy as values.
+pub enum Complexity {
+    Counts8(Vec<u8>, f64),
+    Counts32(Vec<u32>, f64),
+    Values(Vec<f64>),
+}
 
-    // Compute k-mers
-    let k = usize::from(k);
-    let mut kmers: Vec<u64> = Vec::with_capacity(n - k + 1);
+impl Complexity {
+    pub fn len(&self) -> usize {
+        match self {
+            Complexity::Counts8(c, _) => c.len(),
+            Complexity::Counts32(c, _) => c.len(),
+            Complexity::Values(v) => v.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[inline]
+    pub fn value(&self, i: usize) -> f64 {
+        match self {
+            Complexity::Counts8(c, mult) => c[i] as f64 * mult,
+            Complexity::Counts32(c, mult) => c[i] as f64 * mult,
+            Complexity::Values(v) => v[i],
+        }
+    }
+}
+
+// Linguistic complexity function (produces sliding window results)
+pub fn linguistic_complexity(seq: &[u8], k: u8, w: usize) -> Complexity {
+    let ku = usize::from(k);
+    let theoretical_max = std::cmp::min(w + 1 - ku, 1 << (2 * ku));
+    let mult = 1.0 / theoretical_max as f64;
+    let n = seq.len() - w + 1;
+    // distinct counts never exceed theoretical_max
+    if theoretical_max <= usize::from(u8::MAX) {
+        let mut res = Vec::with_capacity(n);
+        distinct_kmers(seq, ku, w, |u| res.push(u as u8));
+        Complexity::Counts8(res, mult)
+    } else {
+        let mut res = Vec::with_capacity(n);
+        distinct_kmers(seq, ku, w, |u| res.push(u as u32));
+        Complexity::Counts32(res, mult)
+    }
+}
+
+// Distinct k-mers per w-base window (step 1)
+fn distinct_kmers(seq: &[u8], k: usize, w: usize, mut emit: impl FnMut(usize)) {
+    let mut kmers: Vec<u64> = Vec::with_capacity(seq.len() - k + 1);
     let mut kmer = 0u64;
     for &base in &seq[..k] {
         kmer = (kmer << 2) | u64::from(base_to_code(base));
@@ -155,47 +250,28 @@ pub fn linguistic_complexity(seq: &[u8], k: u8, w: usize) -> Vec<f64> {
         kmers.push(kmer);
     }
 
-    let theoretical_max = std::cmp::min(w + 1 - k, 1 << (2 * k));
-    let mult = 1.0 / theoretical_max as f64;
-
-    let mut counts: HashMap<u64, u16> = HashMap::new();
-    let mut unique = 0;
+    let per_window = w - k + 1;
+    let mut counts: FxHashMap<u64, u32> = FxHashMap::default();
+    let mut unique = 0usize;
 
     // Initialize first window
-    for &kmer in &kmers[..(w - k + 1)] {
+    for &kmer in &kmers[..per_window] {
         let c = counts.entry(kmer).or_insert(0);
-        if *c == 0 {
-            unique += 1;
-        }
+        unique += (*c == 0) as usize;
         *c += 1;
     }
-
-    let mut res = Vec::with_capacity(n - w + 1);
-    res.push(unique as f64 * mult);
+    emit(unique);
 
     // Slide window
-    for i in 0..(kmers.len() - (w - k + 1)) {
-        let lag_kmer = kmers[i];
-        let new_kmer = kmers[i + (w - k + 1)];
-
-        // Remove outgoing k-mer
-        if let Some(count) = counts.get_mut(&lag_kmer) {
-            *count -= 1;
-            if *count == 0 {
-                unique -= 1;
-            }
-        }
-
-        // Add incoming k-mer
-        let c = counts.entry(new_kmer).or_insert(0);
-        if *c == 0 {
-            unique += 1;
-        }
+    for i in 0..(kmers.len() - per_window) {
+        let c = counts.get_mut(&kmers[i]).expect("outgoing k-mer was counted");
+        *c -= 1;
+        unique -= (*c == 0) as usize;
+        let c = counts.entry(kmers[i + per_window]).or_insert(0);
+        unique += (*c == 0) as usize;
         *c += 1;
-
-        res.push(unique as f64 * mult);
+        emit(unique);
     }
-    res
 }
 
 #[derive(Clone)]
@@ -329,7 +405,7 @@ pub fn reconstruct_path_sequence(path: &Path, nodes: &HashMap<String, Node>) -> 
 }
 
 pub fn find_low_complexity_regions(
-    complexity: &[f64],
+    complexity: &Complexity,
     threshold: f64,
     window_size: usize,
     step_size: usize,
@@ -345,7 +421,8 @@ pub fn find_low_complexity_regions(
     let mut count = 0usize;
     let mut active = false;
 
-    for (i, &score) in complexity.iter().enumerate() {
+    for i in 0..complexity.len() {
+        let score = complexity.value(i);
         if score >= threshold {
             continue;
         }
@@ -415,7 +492,7 @@ pub fn map_regions_to_nodes(
 pub fn map_complexity_to_nodes(
     path: &Path,
     nodes: &HashMap<String, Node>,
-    complexity_values: &[f64],
+    complexity_values: &Complexity,
     window_size: usize,
     step_size: usize,
 ) -> HashMap<String, Vec<f64>> {
@@ -441,7 +518,8 @@ pub fn map_complexity_to_nodes(
     let mut values_per_node: Vec<Vec<f64>> = vec![Vec::new(); positions.len()];
     let mut leading_idx = 0usize;
 
-    for (idx, &value) in complexity_values.iter().enumerate() {
+    for idx in 0..complexity_values.len() {
+        let value = complexity_values.value(idx);
         let window_start = if step_size == window_size {
             idx
         } else {
@@ -558,7 +636,7 @@ impl Measure {
 }
 
 /// Complexity values per path, in path order; None for paths not longer than the window.
-pub fn path_complexities(gfa: &GFA, measure: Measure, window_size: usize) -> Vec<Option<Vec<f64>>> {
+pub fn path_complexities(gfa: &GFA, measure: Measure, window_size: usize) -> Vec<Option<Complexity>> {
     gfa.paths
         .par_iter()
         .map(|path| {
@@ -572,7 +650,9 @@ pub fn path_complexities(gfa: &GFA, measure: Measure, window_size: usize) -> Vec
 
             Some(match measure {
                 Measure::Linguistic { k } => linguistic_complexity(&sequence, k, window_size),
-                Measure::Entropy { step } => shannon_entropy_complexity(&sequence, window_size, step),
+                Measure::Entropy { step } => {
+                    Complexity::Values(shannon_entropy_complexity(&sequence, window_size, step))
+                }
             })
         })
         .collect()
@@ -581,7 +661,7 @@ pub fn path_complexities(gfa: &GFA, measure: Measure, window_size: usize) -> Vec
 /// Nodes overlapping a low-complexity region (windows below threshold, merged within merge_threshold bp).
 pub fn low_complexity_nodes(
     gfa: &GFA,
-    complexities: &[Option<Vec<f64>>],
+    complexities: &[Option<Complexity>],
     measure: Measure,
     window_size: usize,
     threshold: f64,

@@ -170,25 +170,16 @@ fn main() -> std::io::Result<()> {
     };
     let path_results = path_complexities(&gfa, measure, window_size);
 
-    let mut all_complexity_values = Vec::new();
-    let mut path_complexity_data: HashMap<String, Vec<f64>> = HashMap::new();
-
-    for (path, complexity) in gfa.paths.iter().zip(path_results) {
-        let Some(complexity) = complexity else { continue };
-        all_complexity_values.extend(complexity.iter().copied());
-        path_complexity_data.insert(path.name.clone(), complexity);
-    }
-
     // Determine threshold (either automatic or manual)
     let threshold = if is_auto_threshold {
         // Calculate automatic threshold
-        if all_complexity_values.is_empty() {
+        if path_results.iter().flatten().all(|c| c.is_empty()) {
             error!("No complexity values computed, cannot determine automatic threshold");
             std::process::exit(1);
         }
 
         let (q1, q3, iqr, auto_threshold) =
-            calculate_iqr_threshold(&all_complexity_values, args.iqr_multiplier);
+            iqr_threshold(&path_results, args.iqr_multiplier);
 
         info!("Automatic threshold calculation:");
         info!(
@@ -206,6 +197,12 @@ fn main() -> std::io::Result<()> {
         info!("Using manual threshold: {:.4}", manual_threshold);
         manual_threshold
     };
+
+    let mut path_complexity_data: HashMap<String, Complexity> = HashMap::new();
+    for (path, complexity) in gfa.paths.iter().zip(path_results) {
+        let Some(complexity) = complexity else { continue };
+        path_complexity_data.insert(path.name.clone(), complexity);
+    }
 
     info!("Identifying low-complexity regions...");
 
